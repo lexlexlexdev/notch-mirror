@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MirrorView: View {
     static let menuBarVisibilityKey = "showsMenuBarIcon"
+    static let chromeColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.12, alpha: 1)
 
     @ObservedObject var capture: CaptureModel
     @AppStorage(Self.menuBarVisibilityKey) private var showsMenuBarIcon = true
@@ -30,7 +31,9 @@ struct MirrorView: View {
             .clipped()
 
             VStack(spacing: 0) {
-                Divider()
+                Rectangle()
+                    .fill(.white.opacity(0.09))
+                    .frame(height: 1)
                 controls
             }
             .onGeometryChange(for: CGFloat.self) { geometry in
@@ -48,27 +51,22 @@ struct MirrorView: View {
     }
 
     private var controls: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                cameraPicker
-                Spacer(minLength: 0)
-                Button(action: capture.toggleMicrophone) {
-                    Label(micIsOn ? "Stop mic check" : "Check mic", systemImage: micIsOn ? "mic.fill" : "mic")
-                }
-                .help("Test microphone input")
-                settingsMenu
-            }
-            HStack(spacing: 12) {
-                microphonePicker
-                Spacer(minLength: 0)
-                microphoneStatus
-            }
-            .controlSize(.small)
-            .frame(height: 24)
+        HStack(spacing: 10) {
+            cameraPicker
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Rectangle()
+                .fill(.white.opacity(0.12))
+                .frame(width: 1, height: 16)
+            microphonePicker
+                .frame(maxWidth: .infinity, alignment: .leading)
+            microphoneStatus
+                .frame(width: 44)
+            settingsMenu
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, 11)
+        .frame(height: 46)
+        .background(Color(nsColor: Self.chromeColor))
     }
 
     private var microphonePicker: some View {
@@ -85,11 +83,21 @@ struct MirrorView: View {
                 Text("Microphone")
             }
             .pickerStyle(.inline)
+            if capture.microphoneState == .denied {
+                Divider()
+                Button("Microphone Settings") { openPrivacySettings("Microphone") }
+            } else if capture.microphoneState == .unavailable {
+                Divider()
+                Button("Retry Microphone", action: capture.startMicrophone)
+            }
         } label: {
-            Label(selectedName ?? defaultLabel, systemImage: "mic")
-                .lineLimit(1)
+            deviceLabel(
+                selectedName ?? capture.systemMicrophone?.localizedName ?? "Microphone",
+                icon: capture.microphoneState == .denied ? "mic.slash" : "mic"
+            )
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .help("Choose a microphone")
     }
 
@@ -100,15 +108,14 @@ struct MirrorView: View {
             Button("Quit Notch Mirror") { NSApp.terminate(nil) }
         } label: {
             Image(systemName: "gearshape")
+                .frame(width: 22, height: 28)
+                .foregroundStyle(.secondary)
                 .accessibilityLabel("Settings")
         }
+        .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Settings")
-    }
-
-    private var micIsOn: Bool {
-        capture.microphoneState == .starting || capture.microphoneState == .live
     }
 
     private var cameraPicker: some View {
@@ -125,15 +132,31 @@ struct MirrorView: View {
                 }
             }
         } label: {
-            Label(
+            deviceLabel(
                 capture.cameras.first { $0.uniqueID == capture.cameraID }?.localizedName ?? "Camera",
-                systemImage: "video"
+                icon: "video"
             )
-            .lineLimit(1)
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .disabled(capture.cameras.isEmpty)
         .help("Choose a camera")
+    }
+
+    private func deviceLabel(_ name: String, icon: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .foregroundStyle(.secondary)
+            Text(name)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 28)
     }
 
     @ViewBuilder
@@ -167,23 +190,21 @@ struct MirrorView: View {
         switch capture.microphoneState {
         case .idle:
             LevelMeter(level: 0)
-                .frame(width: 102)
                 .accessibilityHidden(true)
         case .starting:
             ProgressView()
+                .controlSize(.mini)
                 .accessibilityLabel("Opening microphone")
-                .frame(width: 102)
         case .live:
             LiveLevelMeter(meter: capture.microphoneMeter)
-                .frame(width: 102)
         case .denied:
-            Button("Microphone Settings") { openPrivacySettings("Microphone") }
+            Image(systemName: "mic.slash")
+                .foregroundStyle(.secondary)
                 .help("Microphone access is off")
         case .unavailable:
-            Text("Microphone unavailable")
-                .font(.caption)
+            Image(systemName: "exclamationmark.circle")
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .help("Microphone unavailable")
         }
     }
 
@@ -204,14 +225,14 @@ private struct LiveLevelMeter: View {
 
 private struct LevelMeter: View {
     let level: Double
-    private let segmentCount = 16
+    private let segmentCount = 8
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 2) {
             ForEach(0..<segmentCount, id: \.self) { index in
                 let lit = index < Int((level * Double(segmentCount)).rounded())
                 RoundedRectangle(cornerRadius: 2)
-                    .fill(lit ? (index >= 13 ? Color.orange : Color.green) : Color.secondary.opacity(0.22))
+                    .fill(lit ? (index == 7 ? Color.orange : Color.mint) : Color.white.opacity(0.14))
             }
         }
         .frame(height: 8)

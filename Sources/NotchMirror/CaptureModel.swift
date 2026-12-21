@@ -41,6 +41,7 @@ final class CaptureModel: NSObject, ObservableObject {
         mElement: kAudioObjectPropertyElementMain
     )
     private var isOpen = false
+    private var shouldStartInitialMicrophone = false
     private var cameraRequest = UUID()
     private var microphoneRequest = UUID()
     private var preferredCameraID = UserDefaults.standard.string(forKey: "cameraID")
@@ -56,6 +57,7 @@ final class CaptureModel: NSObject, ObservableObject {
 
     func open() {
         isOpen = true
+        shouldStartInitialMicrophone = true
         discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
             mediaType: .video,
@@ -72,6 +74,7 @@ final class CaptureModel: NSObject, ObservableObject {
 
     func close() {
         isOpen = false
+        shouldStartInitialMicrophone = false
         cameraRequest = UUID()
         releaseCamera()
         discovery = nil
@@ -107,12 +110,12 @@ final class CaptureModel: NSObject, ObservableObject {
             guard let self, self.cameraRequest == request else { return }
             guard granted else {
                 self.releaseCamera()
-                self.cameraState = .denied
+                self.finishCameraStart(.denied)
                 return
             }
             guard let device = self.cameras.first(where: { $0.uniqueID == self.cameraID }) else {
                 self.releaseCamera()
-                self.cameraState = .unavailable
+                self.finishCameraStart(.unavailable)
                 return
             }
             let camera = self.camera ?? CaptureStream(mediaType: .video)
@@ -128,8 +131,16 @@ final class CaptureModel: NSObject, ObservableObject {
             }) { [weak self] running in
                 guard let self, self.cameraRequest == request else { return }
                 if !running { self.releaseCamera() }
-                self.cameraState = running ? .live : .unavailable
+                self.finishCameraStart(running ? .live : .unavailable)
             }
+        }
+    }
+
+    private func finishCameraStart(_ state: CaptureState) {
+        cameraState = state
+        if shouldStartInitialMicrophone {
+            shouldStartInitialMicrophone = false
+            startMicrophone()
         }
     }
 
@@ -137,16 +148,6 @@ final class CaptureModel: NSObject, ObservableObject {
         camera?.stop()
         camera = nil
         previewLayer = nil
-    }
-
-    func toggleMicrophone() {
-        guard isOpen else { return }
-        switch microphoneState {
-        case .starting, .live:
-            stopMicrophone()
-        case .idle, .denied, .unavailable:
-            startMicrophone()
-        }
     }
 
     func selectMicrophone(_ id: String?) {
@@ -162,7 +163,8 @@ final class CaptureModel: NSObject, ObservableObject {
         microphones.first { $0.uniqueID == microphoneID } ?? systemMicrophone
     }
 
-    private func startMicrophone() {
+    func startMicrophone() {
+        guard isOpen, !shouldStartInitialMicrophone else { return }
         stopMicrophone()
         let request = UUID()
         microphoneRequest = request
@@ -234,7 +236,7 @@ final class CaptureModel: NSObject, ObservableObject {
     }
 
     private func restartMicCheckIfInputChanged(from previousID: String?) {
-        if (microphoneState == .starting || microphoneState == .live),
+        if microphoneState != .idle,
            resolvedMicrophone?.uniqueID != previousID {
             startMicrophone()
         }

@@ -28,6 +28,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             defer: false
         )
         panel.title = "Notch Mirror"
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.backgroundColor = MirrorView.chromeColor
         panel.contentMinSize = NSSize(width: 340, height: 150)
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
