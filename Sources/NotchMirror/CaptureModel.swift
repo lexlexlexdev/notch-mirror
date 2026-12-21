@@ -16,27 +16,18 @@ final class CaptureModel: NSObject, ObservableObject {
     @Published private(set) var cameraID: String?
     @Published private(set) var cameraState: CaptureState = .idle
     @Published private(set) var previewAspectRatio: CGFloat?
+    @Published private(set) var previewLayer: AVCaptureVideoPreviewLayer?
     @Published private(set) var microphoneState: CaptureState = .idle
     @Published private(set) var microphoneName: String?
     @Published private(set) var microphoneLevel: Double = 0
 
-    private let camera = CaptureStream(mediaType: .video)
-    private let microphone = CaptureStream(mediaType: .audio)
-    private let discovery = AVCaptureDevice.DiscoverySession(
-        deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
-        mediaType: .video,
-        position: .unspecified
-    )
+    private var camera: CaptureStream?
+    private var microphone: CaptureStream?
+    private var discovery: AVCaptureDevice.DiscoverySession?
     private var isOpen = false
     private var cameraRequest = UUID()
     private var microphoneRequest = UUID()
     private var preferredCameraID = UserDefaults.standard.string(forKey: "cameraID")
-
-    lazy var previewLayer: AVCaptureVideoPreviewLayer = {
-        let layer = AVCaptureVideoPreviewLayer(session: camera.session)
-        layer.videoGravity = .resizeAspect
-        return layer
-    }()
 
     override init() {
         super.init()
@@ -48,6 +39,11 @@ final class CaptureModel: NSObject, ObservableObject {
 
     func open() {
         isOpen = true
+        discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            mediaType: .video,
+            position: .unspecified
+        )
         refreshCameras()
         startCamera()
     }
@@ -55,7 +51,10 @@ final class CaptureModel: NSObject, ObservableObject {
     func close() {
         isOpen = false
         cameraRequest = UUID()
-        camera.stop()
+        releaseCamera()
+        discovery = nil
+        cameras = []
+        cameraID = nil
         cameraState = .idle
         stopMicrophone()
     }
@@ -73,26 +72,40 @@ final class CaptureModel: NSObject, ObservableObject {
         let request = UUID()
         cameraRequest = request
         cameraState = .starting
-        camera.stop()
-
         authorize(.video) { [weak self] granted in
             guard let self, self.cameraRequest == request else { return }
             guard granted else {
+                self.releaseCamera()
                 self.cameraState = .denied
                 return
             }
             guard let device = self.cameras.first(where: { $0.uniqueID == self.cameraID }) else {
+                self.releaseCamera()
                 self.cameraState = .unavailable
                 return
             }
-            self.camera.start(device, previewLayer: self.previewLayer, onAspectRatio: { [weak self] ratio in
+            let camera = self.camera ?? CaptureStream(mediaType: .video)
+            if self.previewLayer == nil {
+                let layer = AVCaptureVideoPreviewLayer(session: camera.session)
+                layer.videoGravity = .resizeAspect
+                self.previewLayer = layer
+            }
+            self.camera = camera
+            camera.start(device, previewLayer: self.previewLayer, onAspectRatio: { [weak self] ratio in
                 guard let self, self.cameraRequest == request, self.previewAspectRatio != ratio else { return }
                 self.previewAspectRatio = ratio
             }) { [weak self] running in
                 guard let self, self.cameraRequest == request else { return }
+                if !running { self.releaseCamera() }
                 self.cameraState = running ? .live : .unavailable
             }
         }
+    }
+
+    private func releaseCamera() {
+        camera?.stop()
+        camera = nil
+        previewLayer = nil
     }
 
     func toggleMicrophone() {
@@ -121,11 +134,14 @@ final class CaptureModel: NSObject, ObservableObject {
             }
 
             self.microphoneName = device.localizedName
-            self.microphone.start(device, onLevel: { [weak self] level in
+            let microphone = CaptureStream(mediaType: .audio)
+            self.microphone = microphone
+            microphone.start(device, onLevel: { [weak self] level in
                 guard let self, self.microphoneRequest == request, self.microphoneState == .live else { return }
                 self.microphoneLevel = level
             }) { [weak self] running in
                 guard let self, self.microphoneRequest == request else { return }
+                if !running { self.stopMicrophone() }
                 self.microphoneState = running ? .live : .unavailable
             }
         }
@@ -133,7 +149,8 @@ final class CaptureModel: NSObject, ObservableObject {
 
     private func stopMicrophone() {
         microphoneRequest = UUID()
-        microphone.stop()
+        microphone?.stop()
+        microphone = nil
         microphoneState = .idle
         microphoneLevel = 0
         microphoneName = nil
@@ -155,7 +172,7 @@ final class CaptureModel: NSObject, ObservableObject {
     }
 
     private func refreshCameras() {
-        cameras = discovery.devices
+        cameras = discovery?.devices ?? []
         cameraID = cameras.first { $0.uniqueID == preferredCameraID }?.uniqueID
             ?? cameras.first { $0.deviceType == .builtInWideAngleCamera }?.uniqueID
             ?? cameras.first?.uniqueID
@@ -177,11 +194,11 @@ final class CaptureModel: NSObject, ObservableObject {
         let sessionID = ObjectIdentifier(session)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isOpen else { return }
-            if sessionID == ObjectIdentifier(self.camera.session), self.cameraState == .live {
+            if let camera = self.camera, sessionID == ObjectIdentifier(camera.session), self.cameraState == .live {
                 self.cameraState = .unavailable
-                self.camera.stop()
+                self.releaseCamera()
             }
-            if sessionID == ObjectIdentifier(self.microphone.session), self.microphoneState == .live {
+            if let microphone = self.microphone, sessionID == ObjectIdentifier(microphone.session), self.microphoneState == .live {
                 self.stopMicrophone()
                 self.microphoneState = .unavailable
             }
@@ -190,6 +207,10 @@ final class CaptureModel: NSObject, ObservableObject {
 }
 
 private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    // A new stream waits for the previous stream to finish releasing its device.
+    private static let videoQueue = DispatchQueue(label: "dev.aveaxii.notch-mirror.capture.video")
+    private static let audioQueue = DispatchQueue(label: "dev.aveaxii.notch-mirror.capture.audio")
+
     let session = AVCaptureSession()
     private let mediaType: AVMediaType
     private let queue: DispatchQueue
@@ -200,7 +221,7 @@ private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBuffe
 
     init(mediaType: AVMediaType) {
         self.mediaType = mediaType
-        queue = DispatchQueue(label: "dev.aveaxii.notch-mirror.capture.\(mediaType.rawValue)")
+        queue = mediaType == .video ? Self.videoQueue : Self.audioQueue
     }
 
     func start(
@@ -265,6 +286,7 @@ private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBuffe
         if session.isRunning {
             session.stopRunning()
         }
+        guard !session.inputs.isEmpty || !session.outputs.isEmpty else { return }
         session.beginConfiguration()
         session.outputs.forEach { session.removeOutput($0) }
         session.inputs.forEach { session.removeInput($0) }

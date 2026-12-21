@@ -15,7 +15,7 @@ enum NotchMirrorApp {
 
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let capture = CaptureModel()
+    private lazy var capture = CaptureModel()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var notchTriggers: [NSPanel] = []
     private var footerHeight: CGFloat = 0
@@ -28,15 +28,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             defer: false
         )
         panel.title = "Notch Mirror"
-        panel.contentView = NSHostingView(rootView: MirrorView(
-            capture: capture,
-            onMenuBarVisibilityChange: { [weak self] visible in self?.statusItem.isVisible = visible },
-            onFooterHeightChange: { [weak self] height in
-                self?.footerHeight = height
-                self?.fitMirrorToPreview()
-            },
-            onAspectRatioChange: { [weak self] in self?.fitMirrorToPreview() }
-        ))
         panel.contentMinSize = NSSize(width: 340, height: 150)
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
@@ -72,6 +63,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func windowWillClose(_ notification: Notification) {
         capture.close()
+        mirror.contentView = nil
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -109,6 +101,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
 
+        mirror.contentView = NSHostingView(rootView: MirrorView(
+            capture: capture,
+            onMenuBarVisibilityChange: { [weak self] visible in self?.statusItem.isVisible = visible },
+            onFooterHeightChange: { [weak self] height in
+                self?.footerHeight = height
+                self?.fitMirrorToPreview()
+            },
+            onAspectRatioChange: { [weak self] in self?.fitMirrorToPreview() }
+        ))
         let statusWindow = statusItem.isVisible ? statusItem.button?.window : nil
         if let screen = notchScreen ?? statusWindow?.screen ?? NSScreen.main {
             let visible = screen.visibleFrame

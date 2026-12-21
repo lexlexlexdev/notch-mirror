@@ -15,9 +15,12 @@ struct MirrorView: View {
         VStack(spacing: 0) {
             ZStack {
                 Color.black
-                CameraPreview(previewLayer: capture.previewLayer)
-                    .opacity(capture.cameraState == .live ? 1 : 0)
-                    .accessibilityHidden(true)
+                if let layer = capture.previewLayer {
+                    CameraPreview(previewLayer: layer)
+                        .id(ObjectIdentifier(layer))
+                        .opacity(capture.cameraState == .live ? 1 : 0)
+                        .accessibilityHidden(true)
+                }
                 if capture.cameraState != .live {
                     cameraStatus
                         .environment(\.colorScheme, .dark)
