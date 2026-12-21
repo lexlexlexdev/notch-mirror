@@ -58,11 +58,39 @@ struct MirrorView: View {
                 .help("Test microphone input")
                 settingsMenu
             }
-            microphoneStatus
+            HStack(spacing: 12) {
+                microphonePicker
+                Spacer(minLength: 0)
+                microphoneStatus
+            }
+            .controlSize(.small)
+            .frame(height: 24)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    private var microphonePicker: some View {
+        let defaultLabel = capture.systemMicrophone.map { "System Default (\($0.localizedName))" } ?? "System Default"
+        let selectedName = capture.microphones.first { $0.uniqueID == capture.microphoneID }?.localizedName
+        return Menu {
+            Picker(selection: Binding(get: { capture.microphoneID }, set: capture.selectMicrophone)) {
+                Text(defaultLabel).tag(nil as String?)
+                Divider()
+                ForEach(capture.microphones, id: \.uniqueID) { microphone in
+                    Text(microphone.localizedName).tag(Optional(microphone.uniqueID))
+                }
+            } label: {
+                Text("Microphone")
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label(selectedName ?? defaultLabel, systemImage: "mic")
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .help("Choose a microphone")
     }
 
     private var settingsMenu: some View {
@@ -138,31 +166,24 @@ struct MirrorView: View {
     private var microphoneStatus: some View {
         switch capture.microphoneState {
         case .idle:
-            EmptyView()
+            LevelMeter(level: 0)
+                .frame(width: 102)
+                .accessibilityHidden(true)
         case .starting:
-            ProgressView("Opening microphone…")
-                .controlSize(.small)
+            ProgressView()
+                .accessibilityLabel("Opening microphone")
+                .frame(width: 102)
         case .live:
-            HStack(spacing: 12) {
-                Text(capture.microphoneName ?? "Microphone")
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
-                LevelMeter(level: capture.microphoneLevel)
-                    .frame(minWidth: 90, idealWidth: 155, maxWidth: 220)
-            }
-            .font(.caption)
+            LiveLevelMeter(meter: capture.microphoneMeter)
+                .frame(width: 102)
         case .denied:
-            HStack {
-                Text("Microphone access is off")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Microphone Settings") { openPrivacySettings("Microphone") }
-            }
-            .font(.caption)
+            Button("Microphone Settings") { openPrivacySettings("Microphone") }
+                .help("Microphone access is off")
         case .unavailable:
             Text("Microphone unavailable")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 
@@ -170,6 +191,14 @@ struct MirrorView: View {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)") {
             NSWorkspace.shared.open(url)
         }
+    }
+}
+
+private struct LiveLevelMeter: View {
+    @ObservedObject var meter: MicrophoneMeter
+
+    var body: some View {
+        LevelMeter(level: meter.level)
     }
 }
 

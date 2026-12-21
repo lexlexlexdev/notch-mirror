@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CoreAudio
 import Foundation
 
 enum CaptureState: Equatable {
@@ -11,6 +12,11 @@ enum CaptureState: Equatable {
 }
 
 @MainActor
+final class MicrophoneMeter: ObservableObject {
+    @Published var level: Double = 0
+}
+
+@MainActor
 final class CaptureModel: NSObject, ObservableObject {
     @Published private(set) var cameras: [AVCaptureDevice] = []
     @Published private(set) var cameraID: String?
@@ -18,22 +24,33 @@ final class CaptureModel: NSObject, ObservableObject {
     @Published private(set) var previewAspectRatio: CGFloat?
     @Published private(set) var previewLayer: AVCaptureVideoPreviewLayer?
     @Published private(set) var microphoneState: CaptureState = .idle
-    @Published private(set) var microphoneName: String?
-    @Published private(set) var microphoneLevel: Double = 0
+    @Published private(set) var microphones: [AVCaptureDevice] = []
+    @Published private(set) var microphoneID: String?
+    @Published private(set) var systemMicrophone: AVCaptureDevice?
+    let microphoneMeter = MicrophoneMeter()
 
     private var camera: CaptureStream?
     private var microphone: CaptureStream?
     private var discovery: AVCaptureDevice.DiscoverySession?
+    private var microphoneDiscovery: AVCaptureDevice.DiscoverySession?
+    private var defaultInputListener: AudioObjectPropertyListenerBlock?
+    private static let audioSystem = AudioObjectID(kAudioObjectSystemObject)
+    private static let defaultInputProperty = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
     private var isOpen = false
     private var cameraRequest = UUID()
     private var microphoneRequest = UUID()
     private var preferredCameraID = UserDefaults.standard.string(forKey: "cameraID")
+    private var preferredMicrophoneID = UserDefaults.standard.string(forKey: "microphoneID")
 
     override init() {
         super.init()
         let notifications = NotificationCenter.default
-        notifications.addObserver(self, selector: #selector(devicesChanged), name: AVCaptureDevice.wasConnectedNotification, object: nil)
-        notifications.addObserver(self, selector: #selector(devicesChanged), name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(devicesChanged(_:)), name: AVCaptureDevice.wasConnectedNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(devicesChanged(_:)), name: AVCaptureDevice.wasDisconnectedNotification, object: nil)
         notifications.addObserver(self, selector: #selector(captureFailed(_:)), name: AVCaptureSession.runtimeErrorNotification, object: nil)
     }
 
@@ -44,7 +61,12 @@ final class CaptureModel: NSObject, ObservableObject {
             mediaType: .video,
             position: .unspecified
         )
+        microphoneDiscovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone], mediaType: .audio, position: .unspecified
+        )
         refreshCameras()
+        refreshMicrophones()
+        observeDefaultInput()
         startCamera()
     }
 
@@ -53,10 +75,19 @@ final class CaptureModel: NSObject, ObservableObject {
         cameraRequest = UUID()
         releaseCamera()
         discovery = nil
+        microphoneDiscovery = nil
+        if let defaultInputListener {
+            var property = Self.defaultInputProperty
+            AudioObjectRemovePropertyListenerBlock(Self.audioSystem, &property, .main, defaultInputListener)
+            self.defaultInputListener = nil
+        }
         cameras = []
         cameraID = nil
         cameraState = .idle
         stopMicrophone()
+        microphones = []
+        microphoneID = nil
+        systemMicrophone = nil
     }
 
     func selectCamera(_ id: String) {
@@ -118,7 +149,21 @@ final class CaptureModel: NSObject, ObservableObject {
         }
     }
 
+    func selectMicrophone(_ id: String?) {
+        guard preferredMicrophoneID != id else { return }
+        let previous = resolvedMicrophone?.uniqueID
+        preferredMicrophoneID = id
+        UserDefaults.standard.set(id, forKey: "microphoneID")
+        refreshMicrophones()
+        restartMicCheckIfInputChanged(from: previous)
+    }
+
+    private var resolvedMicrophone: AVCaptureDevice? {
+        microphones.first { $0.uniqueID == microphoneID } ?? systemMicrophone
+    }
+
     private func startMicrophone() {
+        stopMicrophone()
         let request = UUID()
         microphoneRequest = request
         microphoneState = .starting
@@ -128,17 +173,19 @@ final class CaptureModel: NSObject, ObservableObject {
                 self.microphoneState = .denied
                 return
             }
-            guard let device = AVCaptureDevice.default(for: .audio) else {
+            self.refreshMicrophones()
+            guard let device = self.resolvedMicrophone else {
                 self.microphoneState = .unavailable
                 return
             }
 
-            self.microphoneName = device.localizedName
             let microphone = CaptureStream(mediaType: .audio)
             self.microphone = microphone
             microphone.start(device, onLevel: { [weak self] level in
                 guard let self, self.microphoneRequest == request, self.microphoneState == .live else { return }
-                self.microphoneLevel = level
+                if self.microphoneMeter.level != level {
+                    self.microphoneMeter.level = level
+                }
             }) { [weak self] running in
                 guard let self, self.microphoneRequest == request else { return }
                 if !running { self.stopMicrophone() }
@@ -152,8 +199,7 @@ final class CaptureModel: NSObject, ObservableObject {
         microphone?.stop()
         microphone = nil
         microphoneState = .idle
-        microphoneLevel = 0
-        microphoneName = nil
+        microphoneMeter.level = 0
     }
 
     private func authorize(_ mediaType: AVMediaType, completion: @escaping @MainActor (Bool) -> Void) {
@@ -178,14 +224,51 @@ final class CaptureModel: NSObject, ObservableObject {
             ?? cameras.first?.uniqueID
     }
 
-    @objc private nonisolated func devicesChanged() {
+    private func refreshMicrophones() {
+        let devices = microphoneDiscovery?.devices ?? []
+        if devices.map(\.uniqueID) != microphones.map(\.uniqueID) { microphones = devices }
+        let selection = microphones.first { $0.uniqueID == preferredMicrophoneID }?.uniqueID
+        if microphoneID != selection { microphoneID = selection }
+        let currentDefault = AVCaptureDevice.default(for: .audio)
+        if systemMicrophone?.uniqueID != currentDefault?.uniqueID { systemMicrophone = currentDefault }
+    }
+
+    private func restartMicCheckIfInputChanged(from previousID: String?) {
+        if (microphoneState == .starting || microphoneState == .live),
+           resolvedMicrophone?.uniqueID != previousID {
+            startMicrophone()
+        }
+    }
+
+    private func audioInputsChanged() {
+        guard isOpen else { return }
+        let previous = resolvedMicrophone?.uniqueID
+        refreshMicrophones()
+        restartMicCheckIfInputChanged(from: previous)
+    }
+
+    private func observeDefaultInput() {
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.audioInputsChanged() }
+        }
+        var property = Self.defaultInputProperty
+        if AudioObjectAddPropertyListenerBlock(Self.audioSystem, &property, .main, listener) == noErr {
+            defaultInputListener = listener
+        }
+    }
+
+    @objc private nonisolated func devicesChanged(_ notification: Notification) {
+        guard let device = notification.object as? AVCaptureDevice else { return }
+        let videoChanged = device.hasMediaType(.video) || device.hasMediaType(.muxed)
+        let audioChanged = device.hasMediaType(.audio) || device.hasMediaType(.muxed)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isOpen else { return }
-            let previousCamera = self.cameraID
-            self.refreshCameras()
-            if self.cameraID != previousCamera {
-                self.startCamera()
+            if videoChanged {
+                let previousCamera = self.cameraID
+                self.refreshCameras()
+                if self.cameraID != previousCamera { self.startCamera() }
             }
+            if audioChanged { self.audioInputsChanged() }
         }
     }
 
