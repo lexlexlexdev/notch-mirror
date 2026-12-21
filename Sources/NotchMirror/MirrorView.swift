@@ -3,7 +3,13 @@ import AVFoundation
 import SwiftUI
 
 struct MirrorView: View {
+    static let menuBarVisibilityKey = "showsMenuBarIcon"
+
     @ObservedObject var capture: CaptureModel
+    @AppStorage(Self.menuBarVisibilityKey) private var showsMenuBarIcon = true
+    let onMenuBarVisibilityChange: (Bool) -> Void
+    let onFooterHeightChange: (CGFloat) -> Void
+    let onAspectRatioChange: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,23 +26,54 @@ struct MirrorView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    cameraPicker
-                    Spacer(minLength: 0)
-                    Button(action: capture.toggleMicrophone) {
-                        Label(micIsOn ? "Stop mic check" : "Check mic", systemImage: micIsOn ? "mic.fill" : "mic")
-                    }
-                    .help("Test microphone input")
-                }
-                microphoneStatus
+            VStack(spacing: 0) {
+                Divider()
+                controls
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.bar)
+            .onGeometryChange(for: CGFloat.self) { geometry in
+                geometry.size.height
+            } action: { height in
+                onFooterHeightChange(height)
+            }
         }
+        .onChange(of: showsMenuBarIcon) { _, visible in
+            onMenuBarVisibilityChange(visible)
+        }
+        .onChange(of: capture.previewAspectRatio) { _, _ in
+            onAspectRatioChange()
+        }
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                cameraPicker
+                Spacer(minLength: 0)
+                Button(action: capture.toggleMicrophone) {
+                    Label(micIsOn ? "Stop mic check" : "Check mic", systemImage: micIsOn ? "mic.fill" : "mic")
+                }
+                .help("Test microphone input")
+                settingsMenu
+            }
+            microphoneStatus
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    private var settingsMenu: some View {
+        Menu {
+            Toggle("Show in menu bar", isOn: $showsMenuBarIcon)
+            Divider()
+            Button("Quit Notch Mirror") { NSApp.terminate(nil) }
+        } label: {
+            Image(systemName: "gearshape")
+                .accessibilityLabel("Settings")
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Settings")
     }
 
     private var micIsOn: Bool {

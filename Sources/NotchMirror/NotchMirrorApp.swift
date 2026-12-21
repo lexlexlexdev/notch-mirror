@@ -18,6 +18,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private let capture = CaptureModel()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var notchTriggers: [NSPanel] = []
+    private var footerHeight: CGFloat = 0
 
     private lazy var mirror: MirrorPanel = {
         let panel = MirrorPanel(
@@ -27,8 +28,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             defer: false
         )
         panel.title = "Notch Mirror"
-        panel.contentView = NSHostingView(rootView: MirrorView(capture: capture))
-        panel.contentMinSize = NSSize(width: 320, height: 250)
+        panel.contentView = NSHostingView(rootView: MirrorView(
+            capture: capture,
+            onMenuBarVisibilityChange: { [weak self] visible in self?.statusItem.isVisible = visible },
+            onFooterHeightChange: { [weak self] height in
+                self?.footerHeight = height
+                self?.fitMirrorToPreview()
+            },
+            onAspectRatioChange: { [weak self] in self?.fitMirrorToPreview() }
+        ))
+        panel.contentMinSize = NSSize(width: 340, height: 150)
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -46,6 +55,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        statusItem.isVisible = UserDefaults.standard.object(forKey: MirrorView.menuBarVisibilityKey) as? Bool ?? true
         refreshNotchTriggers()
     }
 
@@ -55,7 +65,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         if !mirror.isVisible {
-            toggleMirror()
+            toggleMirror(at: statusItem.isVisible ? nil : NSScreen.screens.first { $0.cameraHousingFrame != nil })
         }
         return false
     }
@@ -99,11 +109,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
 
-        let statusWindow = statusItem.button?.window
+        let statusWindow = statusItem.isVisible ? statusItem.button?.window : nil
         if let screen = notchScreen ?? statusWindow?.screen ?? NSScreen.main {
             let visible = screen.visibleFrame
-            let width = min(mirror.frame.width, visible.width)
-            let height = min(mirror.frame.height, visible.height)
+            let fitted = fittedFrameSize(width: mirror.frame.width, on: screen) ?? mirror.frame.size
+            let width = min(fitted.width, visible.width)
+            let height = min(fitted.height, visible.height)
             let centerX = notchScreen?.frame.midX ?? statusWindow?.frame.midX ?? visible.midX
             let x = min(max(centerX - width / 2, visible.minX), visible.maxX - width)
             let y = max(visible.minY, visible.maxY - height - 4)
@@ -111,6 +122,42 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         mirror.makeKeyAndOrderFront(nil)
         capture.open()
+    }
+
+    func windowWillResize(_ sender: NSWindow, to proposedSize: NSSize) -> NSSize {
+        guard sender.inLiveResize, let ratio = capture.previewAspectRatio else { return proposedSize }
+        let width = abs(proposedSize.width - sender.frame.width) >= 1
+            ? proposedSize.width
+            : (proposedSize.height - heightOutsidePreview) * ratio
+        return fittedFrameSize(width: width, on: sender.screen) ?? proposedSize
+    }
+
+    private var heightOutsidePreview: CGFloat {
+        footerHeight + mirror.frameRect(forContentRect: .zero).height
+    }
+
+    private func fittedFrameSize(width: CGFloat, on screen: NSScreen?) -> NSSize? {
+        guard let ratio = capture.previewAspectRatio, footerHeight > 0 else { return nil }
+        let extraHeight = heightOutsidePreview
+        let minimumWidth = max(mirror.contentMinSize.width, (mirror.contentMinSize.height - footerHeight) * ratio)
+        let visible = screen?.visibleFrame.size
+        let maximumWidth = visible.map { min($0.width, ($0.height - extraHeight) * ratio) } ?? .greatestFiniteMagnitude
+        let fittedWidth = max(minimumWidth, min(width, maximumWidth))
+        return NSSize(width: fittedWidth, height: fittedWidth / ratio + extraHeight)
+    }
+
+    private func fitMirrorToPreview() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.mirror.isVisible, !self.mirror.styleMask.contains(.fullScreen),
+                  let screen = self.mirror.screen,
+                  let size = self.fittedFrameSize(width: self.mirror.frame.width, on: screen) else { return }
+            let frame = self.mirror.frame
+            guard abs(size.width - frame.width) >= 0.5 || abs(size.height - frame.height) >= 0.5 else { return }
+            let visible = screen.visibleFrame
+            let x = max(visible.minX, min(frame.midX - size.width / 2, visible.maxX - size.width))
+            let y = max(visible.minY, min(frame.maxY, visible.maxY) - size.height)
+            self.mirror.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: size), display: true)
+        }
     }
 
     private func refreshNotchTriggers() {

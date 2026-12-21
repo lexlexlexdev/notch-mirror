@@ -15,6 +15,7 @@ final class CaptureModel: NSObject, ObservableObject {
     @Published private(set) var cameras: [AVCaptureDevice] = []
     @Published private(set) var cameraID: String?
     @Published private(set) var cameraState: CaptureState = .idle
+    @Published private(set) var previewAspectRatio: CGFloat?
     @Published private(set) var microphoneState: CaptureState = .idle
     @Published private(set) var microphoneName: String?
     @Published private(set) var microphoneLevel: Double = 0
@@ -84,7 +85,10 @@ final class CaptureModel: NSObject, ObservableObject {
                 self.cameraState = .unavailable
                 return
             }
-            self.camera.start(device, previewLayer: self.previewLayer) { [weak self] running in
+            self.camera.start(device, previewLayer: self.previewLayer, onAspectRatio: { [weak self] ratio in
+                guard let self, self.cameraRequest == request, self.previewAspectRatio != ratio else { return }
+                self.previewAspectRatio = ratio
+            }) { [weak self] running in
                 guard let self, self.cameraRequest == request else { return }
                 self.cameraState = running ? .live : .unavailable
             }
@@ -191,6 +195,8 @@ private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBuffe
     private let queue: DispatchQueue
     private var onLevel: ((Double) -> Void)?
     private var nextMeterUpdate: TimeInterval = 0
+    private var formatObserver: NSObjectProtocol?
+    private var videoPort: AVCaptureInput.Port?
 
     init(mediaType: AVMediaType) {
         self.mediaType = mediaType
@@ -200,6 +206,7 @@ private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBuffe
     func start(
         _ device: AVCaptureDevice,
         previewLayer: AVCaptureVideoPreviewLayer? = nil,
+        onAspectRatio: ((CGFloat) -> Void)? = nil,
         onLevel: ((Double) -> Void)? = nil,
         completion: @escaping (Bool) -> Void
     ) {
@@ -216,7 +223,9 @@ private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBuffe
                 self.session.startRunning()
             }
             let running = configured && self.session.isRunning
-            if !running {
+            if running, let onAspectRatio, let port = self.videoPort {
+                self.observeVideoFormat(port, fallback: device.activeFormat.formatDescription, onChange: onAspectRatio)
+            } else if !running {
                 self.reset()
             }
             DispatchQueue.main.async { completion(running) }
@@ -235,6 +244,7 @@ private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBuffe
         guard session.canAddInput(input) else { return false }
         session.addInput(input)
         if mediaType == .video {
+            videoPort = input.ports.first { $0.mediaType == .video }
             return true
         }
 
@@ -246,6 +256,11 @@ private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBuffe
     }
 
     private func reset() {
+        if let formatObserver {
+            NotificationCenter.default.removeObserver(formatObserver)
+            self.formatObserver = nil
+        }
+        videoPort = nil
         onLevel = nil
         if session.isRunning {
             session.stopRunning()
@@ -254,6 +269,33 @@ private final class CaptureStream: NSObject, AVCaptureAudioDataOutputSampleBuffe
         session.outputs.forEach { session.removeOutput($0) }
         session.inputs.forEach { session.removeInput($0) }
         session.commitConfiguration()
+    }
+
+    private func observeVideoFormat(
+        _ port: AVCaptureInput.Port,
+        fallback: CMFormatDescription,
+        onChange: @escaping (CGFloat) -> Void
+    ) {
+        let reportFormat: (CMFormatDescription) -> Void = { format in
+            let size = CMVideoFormatDescriptionGetPresentationDimensions(
+                format, usePixelAspectRatio: true, useCleanAperture: true
+            )
+            guard size.width > 0, size.height > 0 else { return }
+            let ratio = size.width / size.height
+            DispatchQueue.main.async { onChange(ratio) }
+        }
+        formatObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureInput.Port.formatDescriptionDidChangeNotification,
+            object: port,
+            queue: nil
+        ) { [weak self, weak port] _ in
+            guard let self else { return }
+            self.queue.async { [weak self, weak port] in
+                guard let self, let port, self.videoPort === port, let format = port.formatDescription else { return }
+                reportFormat(format)
+            }
+        }
+        reportFormat(port.formatDescription ?? fallback)
     }
 
     func captureOutput(
